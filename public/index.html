@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>五 AI 狼人杀</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0e1015;
+      color: #f1f3f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 16px;
+      max-width: 700px;
+      margin: 0 auto;
+    }
+    h1 { text-align: center; font-size: 22px; margin-bottom: 6px; }
+    .sub { text-align: center; color: #9aa0a6; font-size: 13px; margin-bottom: 14px; }
+    .card {
+      background: #181b22;
+      border: 1px solid #2b303c;
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    button {
+      background: #e03131;
+      color: #fff;
+      border: none;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #2c313d; }
+    button:disabled { opacity: 0.5; }
+    .controls { display: flex; gap: 8px; margin-bottom: 12px; }
+    .controls button { flex: 1; }
+    .players { display: flex; flex-wrap: wrap; gap: 8px; }
+    .player {
+      background: #111319;
+      border: 1px solid #2b303c;
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .player.dead { opacity: 0.4; text-decoration: line-through; }
+    .log {
+      background: #181b22;
+      border-left: 3px solid #5c7cfa;
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-bottom: 8px;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .log.system { border-left-color: #fcc419; background: #232016; font-weight: 600; }
+    .log.secret { border-left-color: #e03131; background: #241519; color: #ffa8a8; }
+    .log.debate { border-left-color: #ff922b; }
+    .log.vote { border-left-color: #20c997; }
+    .tag {
+      font-size: 11px;
+      background: #2b303c;
+      color: #ced4da;
+      padding: 2px 6px;
+      border-radius: 4px;
+      margin-left: 6px;
+    }
+  </style>
+</head>
+<body>
+  <h1>🐺 五 AI 狼人杀</h1>
+  <p class="sub">上帝视角 · 1狼1女1预2民 · 白天自由互撕</p>
+
+  <div class="card">
+    <button style="width:100%" onclick="startGame()">开始新一局</button>
+  </div>
+
+  <div id="statusCard" class="card" style="display:none;">
+    <div id="players" class="players"></div>
+  </div>
+
+  <div id="controls" class="controls" style="display:none;">
+    <button id="stepBtn" onclick="nextStep()">下一步</button>
+    <button id="autoBtn" class="secondary" onclick="toggleAuto()">自动播放</button>
+  </div>
+
+  <div id="logs"></div>
+
+  <script>
+    let state = null;
+    let auto = false;
+    let busy = false;
+
+    const roleMap = { wolf: "🐺狼", witch: "🧪女", seer: "🔮预", villager: "👤民" };
+    const typeMap = { system: "法官", secret: "夜幕密报", speak: "发言", debate: "反驳", vote: "投票" };
+
+    async function startGame() {
+      auto = false;
+      updateAuto();
+      const res = await fetch("/api/start", { method: "POST" });
+      state = await res.json();
+      render();
+    }
+
+    async function nextStep() {
+      if (!state || state.phase === "over" || busy) return;
+      busy = true;
+      const btn = document.getElementById("stepBtn");
+      btn.disabled = true;
+      btn.innerText = "AI 思考中...";
+      try {
+        const res = await fetch("/api/step", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(state)
+        });
+        state = await res.json();
+        render();
+      } catch (e) {
+        alert("请求失败：" + e.message);
+        auto = false;
+        updateAuto();
+      } finally {
+        busy = false;
+        btn.disabled = state.phase === "over";
+        btn.innerText = state.phase === "over" ? "游戏已结束" : "下一步";
+      }
+      if (auto && state.phase !== "over") setTimeout(nextStep, 600);
+      else if (state.phase === "over") { auto = false; updateAuto(); }
+    }
+
+    function toggleAuto() {
+      auto = !auto;
+      updateAuto();
+      if (auto) nextStep();
+    }
+    function updateAuto() {
+      const b = document.getElementById("autoBtn");
+      if (b) b.innerText = auto ? "暂停自动" : "自动播放";
+    }
+
+    function render() {
+      document.getElementById("statusCard").style.display = "block";
+      document.getElementById("controls").style.display = "flex";
+      document.getElementById("players").innerHTML = state.players
+        .map(p => `<div class="player ${p.alive ? "" : "dead"}">${p.name} (${roleMap[p.role]}) ${p.alive ? "" : "💀"}</div>`)
+        .join("");
+
+      document.getElementById("logs").innerHTML = state.history
+        .map(h => {
+          const badge = h.isFallback ? `<span class="tag">代演</span>` : "";
+          return `<div class="log ${h.type}"><strong>[D${h.day} · ${typeMap[h.type] || h.type}] ${h.name}</strong>${badge}<div>${h.text}</div></div>`;
+        })
+        .join("");
+      window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+    }
+  </script>
+</body>
+</html>
