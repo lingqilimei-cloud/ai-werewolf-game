@@ -5,7 +5,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
-const DEBATE_ROUNDS_PER_DAY = 2; // 默认白天反驳 2 轮，更容易吵出火药味
+const DEBATE_ROUNDS_PER_DAY = 2;
 
 const PLAYERS = [
   {
@@ -156,15 +156,63 @@ function checkWinner(players) {
   return null;
 }
 
+function settleNight(state) {
+  const wolfKilled = state.nightKillTarget
+    ? state.players.find((p) => p.name === state.nightKillTarget)
+    : null;
+  const poisonKilled = state.nightPoisonTarget
+    ? state.players.find((p) => p.name === state.nightPoisonTarget)
+    : null;
+
+  const savedByWitch = Boolean(state.nightSaveUsed && wolfKilled);
+  const deadNames = [];
+
+  if (wolfKilled && !savedByWitch && wolfKilled.alive) {
+    wolfKilled.alive = false;
+    deadNames.push(wolfKilled.name);
+  }
+  if (poisonKilled && poisonKilled.alive && poisonKilled.name !== wolfKilled?.name) {
+    poisonKilled.alive = false;
+    deadNames.push(poisonKilled.name);
+  }
+
+  const uniqueDead = [...new Set(deadNames)];
+  state.history.push({
+    day: state.day,
+    type: "system",
+    name: "法官",
+    text: uniqueDead.length
+      ? `天亮了，昨晚【${uniqueDead.join("、")}】倒在血泊中。`
+      : "天亮了，昨晚是平安夜。"
+  });
+
+  const w = checkWinner(state.players);
+  if (w) {
+    state.phase = "over";
+    state.winner = w;
+    state.history.push({
+      day: state.day,
+      type: "system",
+      name: "游戏结束",
+      text: w === "wolf" ? "🐺 狼人阵营获胜！" : "🎉 好人阵营获胜！"
+    });
+  } else {
+    state.phase = "day_speak";
+    state.turnIndex = 0;
+  }
+}
+
 app.post("/api/start", (req, res) => {
-  const roles = shuffle(["wolf", "wolf", "seer", "villager", "villager"]);
+  const roles = shuffle(["wolf", "witch", "seer", "villager", "villager"]);
   const players = PLAYERS.map((p, i) => ({
     id: p.id,
     name: p.name,
     alive: true,
     role: roles[i],
     knownChecks: {},
-    fakeCover: null
+    fakeCover: null,
+    hasAntidote: roles[i] === "witch",
+    hasPoison: roles[i] === "witch"
   }));
 
   res.json({
@@ -173,6 +221,8 @@ app.post("/api/start", (req, res) => {
     debateRound: 0,
     turnIndex: 0,
     nightKillTarget: null,
+    nightSaveUsed: false,
+    nightPoisonTarget: null,
     votes: {},
     winner: null,
     players,
@@ -181,7 +231,7 @@ app.post("/api/start", (req, res) => {
         day: 1,
         type: "system",
         name: "法官",
-        text: "天黑请闭眼。5 人局配置：2 狼人、1 预言家、2 平民。"
+        text: "天黑请闭眼。5 人局配置：1 狼人、1 女巫、1 预言家、2 平民。"
       }
     ]
   });
@@ -194,28 +244,32 @@ app.post("/api/step", async (req, res) => {
   const alive = state.players.filter((p) => p.alive);
   const wolves = alive.filter((p) => p.role === "wolf");
   const seer = alive.find((p) => p.role === "seer");
+  const witch = alive.find((p) => p.role === "witch");
 
   if (state.phase === "night_wolf") {
     const wolf = wolves[0];
+    if (!wolf) {
+      state.phase = seer ? "night_seer" : witch ? "night_witch" : "day_speak";
+      return res.json(state);
+    }
+
     const meta = PLAYERS.find((p) => p.id === wolf.id);
     const targets = alive.filter((p) => p.role !== "wolf").map((p) => p.name);
     const list = targets.length ? targets : alive.map((p) => p.name);
-    const teammates = wolves.map((w) => w.name);
 
-    const prompt = `你是狼人杀【狼人】${meta.name}。人设：${meta.persona}
-活着的狼队友：${teammates.join("、")}。
+    const prompt = `你是狼人杀【狼人】${meta.name}（单刀局，只能靠伪装和挑拨翻盘）。人设：${meta.persona}
 今晚可刀目标：${list.join("、")}。
-请制定今晚的刀法和白天伪装剧本（不要和队友撞同一个假查杀目标）：
+请制定今晚刀法和白天伪装剧本：
 只输出 JSON（不要 markdown）：
 {"target":"刀谁","reason":"15字内理由","claimRole":"seer或villager","fakeTarget":"假查验对象","fakeResult":"狼人或好人"}`;
 
     const r = await callModel(meta, prompt);
     const parsed = parseJsonLoose(r.text, {
       target: list[0],
-      reason: "先刀能带队的人",
-      claimRole: "villager",
+      reason: "先刀带节奏的人",
+      claimRole: "seer",
       fakeTarget: list[0],
-      fakeResult: "好人"
+      fakeResult: "狼人"
     });
     const target = list.includes(parsed.target) ? parsed.target : list[0];
 
@@ -231,7 +285,7 @@ app.post("/api/step", async (req, res) => {
       type: "secret",
       name: "狼人阵营",
       isFallback: r.isFallback,
-      text: `第 ${state.day} 夜刀【${target}】（${parsed.reason}）；${meta.name} 准备伪装成 ${
+      text: `第 ${state.day} 夜刀【${target}】（${parsed.reason}）；准备伪装成 ${
         wolf.fakeCover.claimRole === "seer"
           ? `预言家报查【${wolf.fakeCover.fakeTarget}=${wolf.fakeCover.fakeResult}】`
           : "倒钩/冲锋好人"
@@ -240,23 +294,10 @@ app.post("/api/step", async (req, res) => {
 
     if (seer) {
       state.phase = "night_seer";
+    } else if (witch) {
+      state.phase = "night_witch";
     } else {
-      const killed = state.players.find((p) => p.name === state.nightKillTarget);
-      if (killed) killed.alive = false;
-      state.history.push({
-        day: state.day,
-        type: "system",
-        name: "法官",
-        text: killed ? `天亮了，昨晚【${killed.name}】倒在血泊中。` : "天亮了，昨晚是平安夜。"
-      });
-      const w = checkWinner(state.players);
-      if (w) {
-        state.phase = "over";
-        state.winner = w;
-      } else {
-        state.phase = "day_speak";
-        state.turnIndex = 0;
-      }
+      settleNight(state);
     }
     return res.json(state);
   }
@@ -284,30 +325,59 @@ app.post("/api/step", async (req, res) => {
       text: `查验了【${targetName}】，身份是：${isWolf ? "🐺 狼人" : "✨ 好人"}`
     });
 
-    const killed = state.players.find((p) => p.name === state.nightKillTarget);
-    if (killed) killed.alive = false;
+    if (witch) {
+      state.phase = "night_witch";
+    } else {
+      settleNight(state);
+    }
+    return res.json(state);
+  }
+
+  if (state.phase === "night_witch") {
+    const meta = PLAYERS.find((p) => p.id === witch.id);
+    const poisonCandidates = alive.filter((p) => p.id !== witch.id).map((p) => p.name);
+
+    const prompt = `你是狼人杀【女巫】${meta.name}。人设：${meta.persona}
+今晚被刀玩家：${state.nightKillTarget || "无"}。
+你的解药状态：${witch.hasAntidote ? "可用" : "已用完"}。
+你的毒药状态：${witch.hasPoison ? "可用" : "已用完"}。
+可毒目标（不能毒自己）：${poisonCandidates.join("、")}。
+只输出 JSON（不要 markdown）：
+{"save":false,"poisonTarget":null,"reason":"15字内理由"}`;
+
+    const r = await callModel(meta, prompt);
+    const parsed = parseJsonLoose(r.text, { save: false, poisonTarget: null, reason: "留药观望" });
+
+    const useSave = Boolean(parsed.save && witch.hasAntidote && state.nightKillTarget);
+    const validPoison =
+      parsed.poisonTarget &&
+      witch.hasPoison &&
+      poisonCandidates.includes(parsed.poisonTarget) &&
+      parsed.poisonTarget !== state.nightKillTarget;
+
+    if (useSave) {
+      witch.hasAntidote = false;
+      state.nightSaveUsed = true;
+    }
+    if (validPoison) {
+      witch.hasPoison = false;
+      state.nightPoisonTarget = parsed.poisonTarget;
+    }
+
+    const actions = [];
+    if (useSave) actions.push(`用解药救了【${state.nightKillTarget}】`);
+    if (validPoison) actions.push(`用毒药毒了【${state.nightPoisonTarget}】`);
+    if (!actions.length) actions.push(`未用药（${parsed.reason}）`);
 
     state.history.push({
       day: state.day,
-      type: "system",
-      name: "法官",
-      text: killed ? `天亮了，昨晚【${killed.name}】倒在血泊中。` : "天亮了，昨晚是平安夜。"
+      type: "secret",
+      name: `女巫 ${meta.name}`,
+      isFallback: r.isFallback,
+      text: actions.join("；")
     });
 
-    const w = checkWinner(state.players);
-    if (w) {
-      state.phase = "over";
-      state.winner = w;
-      state.history.push({
-        day: state.day,
-        type: "system",
-        name: "游戏结束",
-        text: w === "wolf" ? "🐺 狼人阵营获胜！" : "🎉 好人阵营获胜！"
-      });
-    } else {
-      state.phase = "day_speak";
-      state.turnIndex = 0;
-    }
+    settleNight(state);
     return res.json(state);
   }
 
@@ -317,7 +387,6 @@ app.post("/api/step", async (req, res) => {
     const checksText = Object.entries(current.knownChecks || {})
       .map(([k, v]) => `${k}=${v}`)
       .join("，");
-    const wolfTeammates = wolves.filter((w) => w.id !== current.id).map((w) => w.name);
 
     const logText = state.history
       .filter((h) => h.type !== "secret")
@@ -325,18 +394,20 @@ app.post("/api/step", async (req, res) => {
       .map((h) => `[第${h.day}天 ${h.name}] ${h.text}`)
       .join("\n");
 
-    const roleGuide =
-      current.role === "wolf"
-        ? `你是狼人，严禁自爆“我是狼人”。活着的狼队友：${
-            wolfTeammates.join("、") || "无"
-          }。你的伪装剧本：${
-            current.fakeCover?.claimRole === "seer"
-              ? `悍跳预言家，报【${current.fakeCover.fakeTarget}】是【${current.fakeCover.fakeResult}】，必要时可踩队友做身份。`
-              : "装好人带节奏，顺着真假预言家的矛盾拱火。"
-          }`
-        : current.role === "seer"
-        ? `你是真预言家，查验记录：${checksText || "暂无"}。必须用逻辑压住悍跳狼。`
-        : "你是平民，靠站队、逻辑和情绪破绽抓狼，别被带偏。";
+    let roleGuide = "你是平民，靠站队、逻辑和情绪破绽抓狼，别被带偏。";
+    if (current.role === "wolf") {
+      roleGuide = `你是唯一狼人，严禁自爆“我是狼人”。伪装剧本：${
+        current.fakeCover?.claimRole === "seer"
+          ? `悍跳预言家，报【${current.fakeCover.fakeTarget}】是【${current.fakeCover.fakeResult}】，挑拨好人互咬。`
+          : "装好人带节奏，顺着真假预言家的矛盾拱火。"
+      }`;
+    } else if (current.role === "seer") {
+      roleGuide = `你是真预言家，查验记录：${checksText || "暂无"}。必须用逻辑压住悍跳狼。`;
+    } else if (current.role === "witch") {
+      roleGuide = `你是女巫（解药${current.hasAntidote ? "有" : "无"}，毒药${
+        current.hasPoison ? "有" : "无"
+      }）。可适度藏身份或用用药逻辑施压，别轻易自曝底牌。`;
+    }
 
     const prompt = `你在玩高强度互撕版狼人杀，你是【${meta.name}】。人设：${meta.persona}
 ${roleGuide}
@@ -345,7 +416,7 @@ ${roleGuide}
 近期公开记录：
 ${logText}
 
-任务：自由开麦发言（2~4 句）。要像真人局一样有伪装、有站队、有施压，不要干巴巴报身份。`;
+任务：自由开麦发言（2~4 句）。要像真人局一样有伪装、有站队、有施压。`;
 
     const r = await callModel(meta, prompt);
     state.history.push({
@@ -382,7 +453,13 @@ ${logText}
 
     const prompt = `狼人杀【自由反驳第 ${state.debateRound} 轮】，你是【${meta.name}】。人设：${meta.persona}
 你的真实身份：${
-      current.role === "wolf" ? "狼人（继续伪装，别认狼）" : current.role === "seer" ? "预言家" : "村民"
+      current.role === "wolf"
+        ? "狼人（继续伪装，别认狼）"
+        : current.role === "seer"
+        ? "预言家"
+        : current.role === "witch"
+        ? "女巫"
+        : "村民"
     }。
 今天发言与反驳：
 ${dayLog}
@@ -433,7 +510,13 @@ ${dayLog}
       .join("\n");
 
     const prompt = `狼人杀投票，你是【${meta.name}】（真实身份：${
-      current.role === "wolf" ? "狼人" : current.role === "seer" ? "预言家" : "村民"
+      current.role === "wolf"
+        ? "狼人"
+        : current.role === "seer"
+        ? "预言家"
+        : current.role === "witch"
+        ? "女巫"
+        : "村民"
     }）。
 今日发言：
 ${dayLog}
@@ -467,13 +550,20 @@ ${dayLog}
       const exiled = state.players.find((p) => p.name === exiledName);
       if (exiled) exiled.alive = false;
 
+      const roleLabel =
+        exiled?.role === "wolf"
+          ? "🐺 狼人"
+          : exiled?.role === "seer"
+          ? "🔮 预言家"
+          : exiled?.role === "witch"
+          ? "🧪 女巫"
+          : "👤 村民";
+
       state.history.push({
         day: state.day,
         type: "system",
         name: "法官",
-        text: `【${exiledName}】以 ${maxV} 票被放逐！身份是：${
-          exiled?.role === "wolf" ? "🐺 狼人" : exiled?.role === "seer" ? "🔮 预言家" : "👤 村民"
-        }`
+        text: `【${exiledName}】以 ${maxV} 票被放逐！身份是：${roleLabel}`
       });
 
       const w = checkWinner(state.players);
@@ -492,6 +582,8 @@ ${dayLog}
         state.phase = "night_wolf";
         state.turnIndex = 0;
         state.nightKillTarget = null;
+        state.nightSaveUsed = false;
+        state.nightPoisonTarget = null;
         state.votes = {};
         state.history.push({
           day: state.day,
